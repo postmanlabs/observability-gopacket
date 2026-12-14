@@ -246,9 +246,10 @@ type page struct {
 	seq        Sequence
 	prev, next *page
 	buf        [pageBytes]byte
-	ac         AssemblerContext // only set for the first page of a packet
+	ac         AssemblerContext
 	seen       time.Time
 	start, end bool
+	first      bool // true for the first page of a packet
 }
 
 func (p *page) getBytes() []byte {
@@ -285,7 +286,7 @@ func (p *page) getSeq() Sequence {
 	return p.seq
 }
 func (p *page) isPacket() bool {
-	return p.ac != nil
+	return p.first
 }
 func (p *page) String() string {
 	return fmt.Sprintf("page@%p{seq: %v, bytes:%d, -> nextSeq:%v} (prev:%p, next:%p)", p, p.seq, len(p.bytes), p.seq+Sequence(len(p.bytes)), p.prev, p.next)
@@ -333,6 +334,7 @@ func (lp *livePacket) convertToPages(pc *pageCache, skip int, ac AssemblerContex
 	current := first
 	current.prev = nil
 	first.ac = ac
+	first.first = true
 	numPages := 1
 	seq, bytes := lp.seq.Add(skip), lp.bytes[skip:]
 	for {
@@ -350,7 +352,8 @@ func (lp *livePacket) convertToPages(pc *pageCache, skip int, ac AssemblerContex
 		current.next = pc.next(ts)
 		current.next.prev = current
 		current = current.next
-		current.ac = nil
+		current.ac = ac
+		current.first = false
 		numPages++
 	}
 	return first, current, numPages

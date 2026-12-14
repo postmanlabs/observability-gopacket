@@ -2095,3 +2095,84 @@ func TestAssemblerContextFromGatherScatter(t *testing.T) {
 		t.Errorf("want: %v\n got: %v\n", expectedCtxs, stream.ctxs)
 	}
 }
+
+// Records sg.AssemblerContext() for every offset of each reassembled
+// ScatterGather.
+type testAllContextsFactory struct {
+	ctxs   []AssemblerContext
+	chunks int
+}
+
+func (tf *testAllContextsFactory) New(a, b gopacket.Flow, tcp *layers.TCP, ac AssemblerContext) Stream {
+	return tf
+}
+func (tf *testAllContextsFactory) Accept(tcp *layers.TCP, ci gopacket.CaptureInfo, dir TCPFlowDirection, seq Sequence, start *bool, ac AssemblerContext) bool {
+	return true
+}
+func (tf *testAllContextsFactory) ReassembledSG(sg ScatterGather, ac AssemblerContext) {
+	bytes, _ := sg.Lengths()
+	for i := 0; i < bytes; i++ {
+		tf.ctxs = append(tf.ctxs, sg.AssemblerContext(i))
+	}
+	tf.chunks += sg.Stats().Chunks
+}
+func (tf *testAllContextsFactory) ReassemblyComplete(ac AssemblerContext) bool {
+	return true
+}
+
+// A packet larger than a page that arrives out of order is cached as several
+// pages. Every offset, including those in non-first pages, must map to the
+// context of the packet it came from.
+func TestAssemblerContextLargeCachedPacket(t *testing.T) {
+	synData := []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}
+	data := make([]byte, pageBytes*3)
+
+	c2sSYN := layers.TCP{
+		SrcPort:   1,
+		DstPort:   2,
+		Seq:       1000,
+		SYN:       true,
+		BaseLayer: layers.BaseLayer{Payload: synData},
+	}
+	c2sLarge := layers.TCP{
+		SrcPort:   1,
+		DstPort:   2,
+		Seq:       1000 + 1 + uint32(len(synData)),
+		BaseLayer: layers.BaseLayer{Payload: data},
+	}
+	c2sSYN.SetInternalPortsForTesting()
+	c2sLarge.SetInternalPortsForTesting()
+
+	tf := testAllContextsFactory{}
+	a := NewAssembler(NewStreamPool(&tf))
+	a.MaxBufferedPagesPerConnection = 4
+
+	// Out of order: gets cached into pages.
+	a.AssembleWithContext(netFlow, &c2sLarge, testCustomContext(2))
+	if len(tf.ctxs) != 0 {
+		t.Fatalf("expected no reassembled bytes yet, got %d", len(tf.ctxs))
+	}
+	// Fills the gap, flushing the cached pages.
+	a.AssembleWithContext(netFlow, &c2sSYN, testCustomContext(1))
+
+	if want := len(synData) + len(data); len(tf.ctxs) != want {
+		t.Fatalf("expected %d reassembled bytes, got %d", want, len(tf.ctxs))
+	}
+	// The SYN packet plus 3 pages for the cached packet.
+	if tf.chunks < 4 {
+		t.Fatalf("expected at least 4 chunks, got %d", tf.chunks)
+	}
+	for i, ac := range tf.ctxs {
+		expected := testCustomContext(2)
+		if i < len(synData) {
+			expected = testCustomContext(1)
+		}
+		ctx, ok := ac.(testCustomContext)
+		if !ok {
+			t.Fatalf("offset %d: expected context of type %T, got %T (%v)", i, expected, ac, ac)
+		}
+		if ctx != expected {
+			t.Fatalf("offset %d: expected context %v, got %v", i, expected, ctx)
+		}
+	}
+}
